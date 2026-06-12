@@ -25,16 +25,32 @@ class BoundAction(BoundModelBase[Action], Action):
 
     model = Action
 
-    def wait_until_finished(self, max_retries: int | None = None) -> None:
+    def wait_until_finished(
+        self,
+        max_retries: int | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> None:
         """Wait until the specific action has status=finished.
 
         :param max_retries: int Specify how many retries will be performed before an ActionTimeoutException will be raised.
+        :param timeout:
+            Optional wall-clock timeout in seconds. When set, an
+            :class:`ActionTimeoutException <hcloud.actions.domain.ActionTimeoutException>`
+            is raised once this duration has elapsed, regardless of how many
+            retries are left. The timeout is measured using a monotonic clock,
+            and the polling will never sleep past the remaining time. Whichever
+            of ``max_retries`` or ``timeout`` is reached first stops the polling.
         :raises: ActionFailedException when action is finished with status==error
-        :raises: ActionTimeoutException when Action is still in status==running after max_retries is reached.
+        :raises: ActionTimeoutException when Action is still in status==running after max_retries is reached or the timeout elapsed.
         """
         if max_retries is None:
             # pylint: disable=protected-access
             max_retries = self._client._client._poll_max_retries
+
+        deadline = None
+        if timeout is not None:
+            deadline = time.monotonic() + timeout
 
         retries = 0
         while True:
@@ -45,7 +61,24 @@ class BoundAction(BoundModelBase[Action], Action):
             retries += 1
             if retries < max_retries:
                 # pylint: disable=protected-access
-                time.sleep(self._client._client._poll_interval_func(retries))
+                interval = self._client._client._poll_interval_func(retries)
+
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ActionTimeoutException(action=self)
+                    if interval >= remaining:
+                        # Do not sleep past the deadline: wait only for the
+                        # remaining time, then check once more so we still
+                        # prefer the real terminal action result if it becomes
+                        # available right at the boundary.
+                        time.sleep(remaining)
+                        self.reload()
+                        if self.status != Action.STATUS_RUNNING:
+                            break
+                        raise ActionTimeoutException(action=self)
+
+                time.sleep(interval)
                 continue
 
             raise ActionTimeoutException(action=self)

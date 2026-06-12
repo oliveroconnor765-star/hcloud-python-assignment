@@ -5,7 +5,7 @@ from unittest import mock
 
 import pytest
 
-from hcloud import Client
+from hcloud import Client, exponential_backoff_function
 from hcloud.actions import (
     ActionFailedException,
     ActionsClient,
@@ -58,6 +58,25 @@ def test_resources_with_actions(client: Client):
         assert member.__class__ is resource_client_class
 
     assert len(members) == len(resources_with_actions)
+
+
+class FakeClock:
+    """Controllable monotonic clock for deterministic action-polling tests.
+
+    ``monotonic()`` returns the current virtual time and ``sleep()`` advances
+    it, allowing wall-clock deadlines to be exercised without real waiting.
+    """
+
+    def __init__(self, start: float = 0.0):
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, duration: float) -> None:
+        self.sleeps.append(duration)
+        self.now += duration
 
 
 class TestBoundAction:
@@ -131,6 +150,152 @@ class TestBoundAction:
         assert exc.value.action.id == 1
 
         assert request_mock.call_count == 1
+
+    @staticmethod
+    def _bound_action(
+        request_mock: mock.MagicMock,
+        data: dict,
+        *,
+        poll_interval,
+        poll_max_retries: int = 120,
+    ) -> BoundAction:
+        client = Client(
+            token="TOKEN",
+            poll_interval=poll_interval,
+            poll_max_retries=poll_max_retries,
+        )
+        client._client.request = request_mock
+        return BoundAction(client=client.actions, data=data)
+
+    @staticmethod
+    def _patched_clock(clock: FakeClock):
+        # Replace the ``time`` module used by the action polling loop with our
+        # controllable clock so that ``monotonic`` and ``sleep`` stay consistent.
+        fake_time = mock.Mock(monotonic=clock.monotonic, sleep=clock.sleep)
+        return mock.patch("hcloud.actions.client.time", fake_time)
+
+    def test_wait_until_finished_timeout_clamps_slow_interval(
+        self,
+        request_mock: mock.MagicMock,
+        action1_running,
+    ):
+        # Exponential backoff would sleep 2, 4, 8, ... seconds between polls.
+        bound_action = self._bound_action(
+            request_mock,
+            action1_running,
+            poll_interval=exponential_backoff_function(
+                base=1.0, multiplier=2, cap=600.0
+            ),
+            poll_max_retries=100,
+        )
+        # The action never finishes.
+        request_mock.return_value = {"action": action1_running}
+
+        clock = FakeClock()
+        with self._patched_clock(clock):
+            with pytest.raises(ActionTimeoutException) as exc:
+                bound_action.wait_until_finished(timeout=10.0)
+
+        assert exc.value.action.id == 1
+        # Polling never slept past the wall-clock deadline.
+        assert clock.now == 10.0
+        assert sum(clock.sleeps) == 10.0
+        # The last sleep was clamped to the remaining 4s instead of the full
+        # exponential interval of 8s.
+        assert clock.sleeps == [2.0, 4.0, 4.0]
+        # Three polls plus one final reload at the deadline boundary.
+        assert request_mock.call_count == 4
+
+    def test_wait_until_finished_timeout_prefers_terminal_result(
+        self,
+        request_mock: mock.MagicMock,
+        action1_running,
+        action1_success,
+    ):
+        bound_action = self._bound_action(
+            request_mock,
+            action1_running,
+            poll_interval=exponential_backoff_function(
+                base=1.0, multiplier=2, cap=600.0
+            ),
+            poll_max_retries=100,
+        )
+        # The action becomes successful exactly on the boundary reload.
+        request_mock.side_effect = [
+            {"action": action1_running},
+            {"action": action1_running},
+            {"action": action1_running},
+            {"action": action1_success},
+        ]
+
+        clock = FakeClock()
+        with self._patched_clock(clock):
+            bound_action.wait_until_finished(timeout=10.0)
+
+        # The real terminal result is preferred over a timeout at the boundary.
+        assert bound_action.status == "success"
+        assert clock.now == 10.0
+        assert request_mock.call_count == 4
+
+    def test_wait_until_finished_timeout_error_not_masked(
+        self,
+        request_mock: mock.MagicMock,
+        action1_running,
+        action1_error,
+    ):
+        bound_action = self._bound_action(
+            request_mock,
+            action1_running,
+            poll_interval=exponential_backoff_function(
+                base=1.0, multiplier=2, cap=600.0
+            ),
+            poll_max_retries=100,
+        )
+        # The action fails exactly on the boundary reload.
+        request_mock.side_effect = [
+            {"action": action1_running},
+            {"action": action1_running},
+            {"action": action1_running},
+            {"action": action1_error},
+        ]
+
+        clock = FakeClock()
+        with self._patched_clock(clock):
+            # A failed action must raise ActionFailedException, never be masked
+            # as an ActionTimeoutException at the deadline boundary.
+            with pytest.raises(ActionFailedException) as exc:
+                bound_action.wait_until_finished(timeout=10.0)
+
+        assert bound_action.status == "error"
+        assert exc.value.action.id == 1
+        assert request_mock.call_count == 4
+
+    def test_wait_until_finished_timeout_with_max_retries(
+        self,
+        request_mock: mock.MagicMock,
+        action1_running,
+    ):
+        # A constant 1s interval with a generous 1000s timeout: max_retries is
+        # reached long before the wall-clock deadline.
+        bound_action = self._bound_action(
+            request_mock,
+            action1_running,
+            poll_interval=1.0,
+            poll_max_retries=120,
+        )
+        request_mock.return_value = {"action": action1_running}
+
+        clock = FakeClock()
+        with self._patched_clock(clock):
+            with pytest.raises(ActionTimeoutException) as exc:
+                bound_action.wait_until_finished(max_retries=2, timeout=1000.0)
+
+        assert exc.value.action.id == 1
+        # Stopped by max_retries, well before the timeout deadline.
+        assert clock.now == 1.0
+        assert clock.sleeps == [1.0]
+        # Two polls (max_retries=2); no extra boundary reload.
+        assert request_mock.call_count == 2
 
 
 class TestResourceActionsClient:
