@@ -132,6 +132,213 @@ class TestBoundAction:
 
         assert request_mock.call_count == 1
 
+    def test_wait_until_finished_timeout_expires(
+        self,
+        request_mock: mock.MagicMock,
+        bound_running_action,
+        action1_running,
+    ):
+        """Timeout should raise ActionTimeoutException when the action is still
+        running after the deadline, even if max_retries is large."""
+        # The action stays running forever.
+        request_mock.return_value = {"action": action1_running}
+
+        clock = [0.0]
+        sleep_log = []
+
+        def fake_monotonic():
+            return clock[0]
+
+        def fake_sleep(seconds):
+            sleep_log.append(seconds)
+            # Simulate that sleeping advances the monotonic clock.
+            clock[0] += seconds
+
+        with (
+            mock.patch("hcloud.actions.client.time.monotonic", side_effect=fake_monotonic),
+            mock.patch("hcloud.actions.client.time.sleep", side_effect=fake_sleep),
+        ):
+            with pytest.raises(ActionTimeoutException):
+                bound_running_action.wait_until_finished(
+                    max_retries=100,
+                    timeout=5.0,
+                )
+
+        # Every sleep should have been clamped to the remaining budget.
+        for s in sleep_log:
+            assert s <= 5.0 + 1e-9
+        # Total slept time must not exceed the deadline (with tolerance).
+        assert sum(sleep_log) <= 5.0 + 1e-9
+
+    def test_wait_until_finished_timeout_clamps_exponential_backoff(
+        self,
+        request_mock: mock.MagicMock,
+        bound_running_action,
+        action1_running,
+    ):
+        """With a slow/exponential interval function, sleep must be clamped to
+        the remaining wall-clock budget and not overshoot the deadline."""
+        request_mock.return_value = {"action": action1_running}
+
+        clock = [0.0]
+        sleep_log = []
+
+        def fake_monotonic():
+            return clock[0]
+
+        def fake_sleep(seconds):
+            sleep_log.append(seconds)
+            clock[0] += seconds
+
+        # Exponential backoff: 1, 2, 4, 8, ... seconds.
+        def backoff(retries):
+            return 2 ** (retries - 1)
+
+        bound_running_action._client._client._poll_interval_func = backoff
+
+        with (
+            mock.patch("hcloud.actions.client.time.monotonic", side_effect=fake_monotonic),
+            mock.patch("hcloud.actions.client.time.sleep", side_effect=fake_sleep),
+        ):
+            with pytest.raises(ActionTimeoutException):
+                bound_running_action.wait_until_finished(
+                    max_retries=100,
+                    timeout=6.0,
+                )
+
+        # The backoff would ask for 1 + 2 + 4 = 7s > 6s budget, so the last
+        # sleeps must be clamped and total must not exceed 6s.
+        assert sum(sleep_log) <= 6.0 + 1e-9
+        # At least one sleep should have been clamped (i.e. shorter than the
+        # raw backoff value).
+        raw_intervals = [backoff(i) for i in range(1, len(sleep_log) + 1)]
+        assert any(actual < raw for actual, raw in zip(sleep_log, raw_intervals))
+
+    def test_wait_until_finished_terminal_result_at_deadline_boundary(
+        self,
+        request_mock: mock.MagicMock,
+        bound_running_action,
+        action1_running,
+        action1_success,
+    ):
+        """When the deadline expires but the final reload shows success, the
+        real terminal result must be preferred over a timeout."""
+        # First reload: running. After sleep, deadline expires, final reload: success.
+        request_mock.side_effect = [
+            {"action": action1_running},
+            {"action": action1_success},
+        ]
+
+        clock = [0.0]
+
+        def fake_monotonic():
+            return clock[0]
+
+        def fake_sleep(seconds):
+            # Advance past the deadline during sleep.
+            clock[0] += seconds + 10.0
+
+        with (
+            mock.patch("hcloud.actions.client.time.monotonic", side_effect=fake_monotonic),
+            mock.patch("hcloud.actions.client.time.sleep", side_effect=fake_sleep),
+        ):
+            # Should NOT raise -- action completed successfully at the boundary.
+            bound_running_action.wait_until_finished(
+                max_retries=100,
+                timeout=1.0,
+            )
+
+        assert bound_running_action.status == "success"
+
+    def test_wait_until_finished_error_at_deadline_boundary(
+        self,
+        request_mock: mock.MagicMock,
+        bound_running_action,
+        action1_running,
+        action1_error,
+    ):
+        """An action that ends in the error state at the deadline boundary must
+        raise ActionFailedException, not ActionTimeoutException."""
+        request_mock.side_effect = [
+            {"action": action1_running},
+            {"action": action1_error},
+        ]
+
+        clock = [0.0]
+
+        def fake_monotonic():
+            return clock[0]
+
+        def fake_sleep(seconds):
+            clock[0] += seconds + 10.0
+
+        with (
+            mock.patch("hcloud.actions.client.time.monotonic", side_effect=fake_monotonic),
+            mock.patch("hcloud.actions.client.time.sleep", side_effect=fake_sleep),
+        ):
+            with pytest.raises(ActionFailedException) as exc:
+                bound_running_action.wait_until_finished(
+                    max_retries=100,
+                    timeout=1.0,
+                )
+
+        assert exc.value.action.id == 1
+        assert bound_running_action.status == "error"
+
+    def test_wait_until_finished_max_retries_still_wins_without_timeout(
+        self,
+        request_mock: mock.MagicMock,
+        bound_running_action,
+        action1_running,
+    ):
+        """Without a timeout, max_retries must still govern the polling limit,
+        preserving backward compatibility."""
+        request_mock.return_value = {"action": action1_running}
+
+        with pytest.raises(ActionTimeoutException):
+            bound_running_action.wait_until_finished(max_retries=2)
+
+        # Initial reload + 1 retry poll (max_retries=2 means 1 retry allowed
+        # after initial check, matching the pre-change semantics where
+        # retries < max_retries gates the sleep).
+        # With the new code: retries starts at 0, incremented to 1 after first
+        # running check; 1 < 2 so sleep; then reloaded; incremented to 2;
+        # 2 >= 2 so raise. So request_mock called 2 times.
+        assert request_mock.call_count == 2
+
+    def test_wait_until_finished_timeout_zero_raises_immediately(
+        self,
+        request_mock: mock.MagicMock,
+        bound_running_action,
+        action1_running,
+    ):
+        """A zero-second timeout should expire after the first reload shows
+        running, without sleeping."""
+        request_mock.return_value = {"action": action1_running}
+
+        clock = [0.0]
+        sleep_calls = []
+
+        def fake_monotonic():
+            return clock[0]
+
+        def fake_sleep(seconds):
+            sleep_calls.append(seconds)
+            clock[0] += seconds
+
+        with (
+            mock.patch("hcloud.actions.client.time.monotonic", side_effect=fake_monotonic),
+            mock.patch("hcloud.actions.client.time.sleep", side_effect=fake_sleep),
+        ):
+            with pytest.raises(ActionTimeoutException):
+                bound_running_action.wait_until_finished(
+                    max_retries=100,
+                    timeout=0.0,
+                )
+
+        # No sleep should have occurred -- deadline was already at 0.
+        assert len(sleep_calls) == 0
+
 
 class TestResourceActionsClient:
     """

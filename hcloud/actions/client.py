@@ -25,16 +25,32 @@ class BoundAction(BoundModelBase[Action], Action):
 
     model = Action
 
-    def wait_until_finished(self, max_retries: int | None = None) -> None:
+    def wait_until_finished(
+        self,
+        max_retries: int | None = None,
+        timeout: float | None = None,
+    ) -> None:
         """Wait until the specific action has status=finished.
 
-        :param max_retries: int Specify how many retries will be performed before an ActionTimeoutException will be raised.
+        :param max_retries: Specify how many retries will be performed before an
+            ActionTimeoutException will be raised.
+        :param timeout: Optional wall-clock deadline in seconds. When set, polling
+            will stop once this many seconds (measured with a monotonic clock) have
+            elapsed, even if ``max_retries`` has not been reached. The sleep between
+            polls is shortened so the deadline is not exceeded. If the action reaches
+            a terminal state (success or error) exactly at the boundary, that real
+            result is preferred over a timeout.
         :raises: ActionFailedException when action is finished with status==error
-        :raises: ActionTimeoutException when Action is still in status==running after max_retries is reached.
+        :raises: ActionTimeoutException when Action is still in status==running after
+            max_retries is reached or the timeout expires.
         """
         if max_retries is None:
             # pylint: disable=protected-access
             max_retries = self._client._client._poll_max_retries
+
+        deadline = None
+        if timeout is not None:
+            deadline = time.monotonic() + timeout
 
         retries = 0
         while True:
@@ -43,12 +59,36 @@ class BoundAction(BoundModelBase[Action], Action):
                 break
 
             retries += 1
-            if retries < max_retries:
-                # pylint: disable=protected-access
-                time.sleep(self._client._client._poll_interval_func(retries))
-                continue
 
-            raise ActionTimeoutException(action=self)
+            # Determine whether we have budget (retries and time) for another poll.
+            if retries >= max_retries:
+                raise ActionTimeoutException(action=self)
+
+            # pylint: disable=protected-access
+            interval = self._client._client._poll_interval_func(retries)
+
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    # Deadline already passed; do one final reload to prefer a real
+                    # terminal result before giving up.
+                    self.reload()
+                    if self.status != Action.STATUS_RUNNING:
+                        break
+                    raise ActionTimeoutException(action=self)
+
+                # Clamp the sleep so we don't overshoot the deadline.
+                interval = min(interval, remaining)
+
+            time.sleep(interval)
+
+            # After sleeping, check deadline again before looping. If time is up,
+            # do one final reload so a terminal result at the boundary wins.
+            if deadline is not None and time.monotonic() >= deadline:
+                self.reload()
+                if self.status != Action.STATUS_RUNNING:
+                    break
+                raise ActionTimeoutException(action=self)
 
         if self.status == Action.STATUS_ERROR:
             raise ActionFailedException(action=self)
